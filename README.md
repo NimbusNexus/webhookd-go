@@ -14,7 +14,7 @@ import webhooks "github.com/NimbusNexus/webhooks-go"
 
 The module path's last element is `webhooks-go`, but the package is named `webhooks` — the explicit
 alias above keeps that visible at the call site. Every symbol below is reached through it
-(`webhooks.Verify`, `webhooks.New`, and so on).
+(`webhooks.VerifyHeaders`, `webhooks.New`, and so on).
 
 ## Verify an incoming webhook (subscribers)
 
@@ -29,7 +29,6 @@ package main
 import (
 	"io"
 	"net/http"
-	"strconv"
 
 	webhooks "github.com/NimbusNexus/webhooks-go"
 )
@@ -43,18 +42,10 @@ func handleWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var opts *webhooks.VerifyOptions
-	if raw := r.Header.Get("X-Webhook-Timestamp"); raw != "" {
-		ts, perr := strconv.ParseInt(raw, 10, 64)
-		if perr != nil {
-			http.Error(w, "invalid signature", http.StatusBadRequest) // malformed timestamp
-			return
-		}
-		opts = &webhooks.VerifyOptions{Timestamp: &ts} // enforces the 300s replay window
-	}
-
-	if !webhooks.Verify(signingSecret, body, r.Header.Get("X-Webhook-Signature"), opts) {
-		http.Error(w, "invalid signature", http.StatusBadRequest) // forged, tampered, or replayed
+	// Both headers exactly as received; enforces the 300s replay window.
+	if !webhooks.VerifyHeaders(signingSecret, body,
+		r.Header.Get("X-Webhook-Signature"), r.Header.Get("X-Webhook-Timestamp"), nil) {
+		http.Error(w, "invalid signature", http.StatusBadRequest) // forged, tampered, replayed, or no timestamp
 		return
 	}
 
@@ -63,18 +54,59 @@ func handleWebhook(w http.ResponseWriter, r *http.Request) {
 }
 ```
 
-`X-Webhook-Signature` may carry a single token, or several comma-separated tokens during a
-signing-secret rotation — `Verify` accepts the request if **any** token matches, using a
-constant-time comparison. See [`examples/receiver`](./examples/receiver) for a full runnable server.
+`VerifyHeaders` returns `false`, and never panics, for anything it can't verify:
+
+- **No timestamp.** A request without `X-Webhook-Timestamp` is refused, because webhookd always sends
+  one. Checking the signature over the body alone would let anyone holding a delivery replay it at
+  any time, with its timestamp moved into the body.
+- **A malformed timestamp.** It must be 1–20 ASCII digits, within 300 seconds of now
+  (`ToleranceSeconds` changes that). The signature is checked over the header's exact digits, so
+  a re-spelled timestamp such as `+<ts>` or `0<ts>` doesn't match.
+- **A malformed signature.** `X-Webhook-Signature` may carry a single `sha256=<hex>` token, or several
+  comma-separated tokens during a signing-secret rotation. `VerifyHeaders` accepts the request if
+  **any** token matches, using a constant-time comparison. Each token needs its `sha256=` prefix.
+- **A signing secret that is empty, or only zero bytes.** Anyone can sign with either.
+
+See [`examples/receiver`](./examples/receiver) for a full runnable server.
+
+`Verify(secret, body, signature, &VerifyOptions{Timestamp: &ts})` takes a timestamp you parsed
+yourself. It's deprecated, because a parsed value can't show how the header was spelled: use
+`VerifyHeaders`.
+
+If a sender signs the body alone, with no timestamp, set
+`VerifyOptions{AllowBodyOnlyWithoutReplayProtection: true}`. As its name says, that gives up replay
+protection for those requests. webhookd never needs it.
 
 `Sign(secret, body, timestamp)` produces the same `sha256=<hex>` signature the server sends; it's
-mainly useful for tests — subscribers call `Verify`.
+mainly useful for tests — subscribers call `VerifyHeaders`.
+
+### Upgrading to 0.9.0
+
+The changes below are breaking:
+
+- **`VerifyHeaders` is new, and `Verify` is deprecated.** `Verify` still compiles, but it takes a
+  timestamp you parsed yourself, and `strconv.ParseInt` also reads `+<ts>` and leading zeros, so it
+  can't refuse a re-spelled header. `VerifyHeaders` takes the header string and checks its digits.
+- **A missing timestamp is refused,** by both. 0.8's `Verify` checked the signature over the body
+  alone when `opts` or `opts.Timestamp` was nil. A handler that passes no timestamp now refuses
+  every webhookd delivery.
+- **`Verify` refuses a negative timestamp,** and `VerifyHeaders` refuses a request when
+  `opts.Timestamp` is set as well.
+- **Each token needs its `sha256=` prefix.** 0.8 added a missing one.
+- **A signing secret that is empty, or only zero bytes, is refused.** HMAC pads a key shorter than
+  64 bytes with zero bytes, so an all-zero key signs as the empty key does.
+- **`nn-webhooks verify` without `--timestamp` prints "failed",** unless
+  `--allow-body-only-without-replay-protection` is given.
+
+A handler that passes both headers as received keeps accepting every webhookd delivery: webhookd
+always sends a timestamp of plain digits, and `sha256=` on every token.
 
 ## Answer endpoint verification (subscribers)
 
 Where verification is required (always on the Free plan), webhookd delivers nothing to an endpoint
 until it passes: it sends a signed `webhook.verify` event carrying a random challenge, and the endpoint
-answers 2xx with that challenge in its body. Once `Verify` has accepted the request, one call answers it:
+answers 2xx with that challenge in its body. Once `VerifyHeaders` has accepted the request, one call
+answers it:
 
 ```go
 if challenge, ok := webhooks.ChallengeResponse(body); ok {
@@ -319,7 +351,8 @@ nn-webhooks endpoints delete <id>
 nn-webhooks deliveries list --status dead
 nn-webhooks deliveries redeliver <id>
 
-# Verify a webhook — the raw body is read from stdin; prints "ok"/"failed" and exits 0/1:
+# Verify a webhook — the raw body is read from stdin; prints "ok"/"failed" and exits 0/1.
+# --timestamp is the X-Webhook-Timestamp header as received; without it, verify prints "failed".
 nn-webhooks verify --secret whsec_… --signature "$SIG" --timestamp "$TS" < body.json
 
 nn-webhooks version

@@ -14,7 +14,6 @@ import (
 	"log"
 	"net/http"
 	"os"
-	"strconv"
 
 	webhooks "github.com/NimbusNexus/webhooks-go"
 )
@@ -37,20 +36,11 @@ func main() {
 			return
 		}
 
-		// X-Webhook-Timestamp arrives as a string; parse it so Verify can enforce the replay window.
-		// A missing or malformed timestamp is rejected rather than silently verified body-only.
-		var opts *webhooks.VerifyOptions
-		if raw := r.Header.Get("X-Webhook-Timestamp"); raw != "" {
-			ts, perr := strconv.ParseInt(raw, 10, 64)
-			if perr != nil {
-				reject(w) // malformed timestamp — never authenticate it
-				return
-			}
-			opts = &webhooks.VerifyOptions{Timestamp: &ts}
-		}
-
-		if !webhooks.Verify(secret, body, r.Header.Get("X-Webhook-Signature"), opts) {
-			reject(w) // forged, tampered, or replayed
+		// Pass both headers exactly as received. VerifyHeaders checks that X-Webhook-Timestamp is
+		// 1–20 digits within the 300s replay window, and refuses a request without one.
+		if !webhooks.VerifyHeaders(secret, body,
+			r.Header.Get("X-Webhook-Signature"), r.Header.Get("X-Webhook-Timestamp"), nil) {
+			reject(w) // forged, tampered, replayed, or no timestamp
 			return
 		}
 

@@ -22,7 +22,6 @@ import (
 	"io"
 	"os"
 	"os/signal"
-	"strconv"
 	"strings"
 	"time"
 
@@ -136,10 +135,11 @@ func cmdVersion() error {
 // ---------------------------------------------------------------------------
 
 func cmdVerify(args []string) {
-	fs := newFlagSet("nn-webhooks verify", "Usage: nn-webhooks verify --secret S --signature SIG [--timestamp TS]\n\nReads the raw webhook body from stdin, prints \"ok\"/\"failed\", and exits 0/1.")
+	fs := newFlagSet("nn-webhooks verify", "Usage: nn-webhooks verify --secret S --signature SIG --timestamp TS\n\nReads the raw webhook body from stdin, prints \"ok\"/\"failed\", and exits 0/1.\nWithout --timestamp it prints \"failed\": webhookd always sends one.")
 	secret := fs.String("secret", "", "signing secret (required)")
 	signature := fs.String("signature", "", "X-Webhook-Signature header value (required)")
-	timestamp := fs.String("timestamp", "", "X-Webhook-Timestamp header value (unix seconds)")
+	timestamp := fs.String("timestamp", "", "X-Webhook-Timestamp header value, exactly as received (unix seconds)")
+	bodyOnly := fs.Bool("allow-body-only-without-replay-protection", false, "with no --timestamp, check the signature over the body alone; anyone holding such a request can replay it at any time")
 	mustParse(fs, args)
 
 	if *secret == "" || *signature == "" {
@@ -154,18 +154,10 @@ func cmdVerify(args []string) {
 		os.Exit(2)
 	}
 
-	var opts *webhooks.VerifyOptions
-	if *timestamp != "" {
-		ts, perr := strconv.ParseInt(*timestamp, 10, 64)
-		if perr != nil {
-			// A malformed timestamp verifies as false, never a panic.
-			fmt.Println("failed")
-			os.Exit(1)
-		}
-		opts = &webhooks.VerifyOptions{Timestamp: &ts}
-	}
-
-	if webhooks.Verify(*secret, body, *signature, opts) {
+	// The timestamp goes in as typed, so VerifyHeaders checks its digits: a malformed or missing
+	// one verifies as false, never a panic.
+	opts := &webhooks.VerifyOptions{AllowBodyOnlyWithoutReplayProtection: *bodyOnly}
+	if webhooks.VerifyHeaders(*secret, body, *signature, *timestamp, opts) {
 		fmt.Println("ok")
 		os.Exit(0)
 	}

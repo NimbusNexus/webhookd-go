@@ -106,7 +106,8 @@ nn-webhooks endpoints delete ep_123
 nn-webhooks deliveries list --status dead
 nn-webhooks deliveries redeliver dlv_456
 
-# Verify a received webhook — the raw body comes from stdin; prints "ok"/"failed", exits 0/1:
+# Verify a received webhook — the raw body comes from stdin; prints "ok"/"failed", exits 0/1.
+# --timestamp is the X-Webhook-Timestamp header as received; without it, verify prints "failed".
 nn-webhooks verify --secret whsec_... --signature sha256=... --timestamp "$TS" < body.json
 ```
 
@@ -125,7 +126,10 @@ everything.
 
 Every command that returns data prints JSON, so it pipes into `jq` without a `--format` flag to
 remember. The exception is `verify`, which prints `ok`/`failed` and exits 0/1 so it can be used
-directly in a shell condition.
+directly in a shell condition. It needs `--timestamp`, because webhookd always sends one: a timestamp
+must be 1–20 digits within 300 seconds of now. For a sender that signs the body alone,
+`--allow-body-only-without-replay-protection` checks a request without `--timestamp` over its body.
+That gives up replay protection, as the flag's name says.
 
 ## Versions
 

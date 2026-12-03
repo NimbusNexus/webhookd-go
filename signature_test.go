@@ -39,23 +39,30 @@ func loadVectors(t *testing.T) []sigVector {
 }
 
 // TestSharedSignatureVectors is the hard cross-language gate: every server-produced vector must be
-// reproduced byte-for-byte by Sign and accepted by Verify.
+// reproduced byte-for-byte by Sign and accepted by VerifyHeaders and Verify. A failure prints no
+// signature.
 func TestSharedSignatureVectors(t *testing.T) {
 	for _, v := range loadVectors(t) {
 		v := v
 		t.Run(v.Name, func(t *testing.T) {
-			got := Sign(v.Secret, []byte(v.Body), v.Timestamp)
-			if got != v.Signature {
-				t.Fatalf("Sign mismatch:\n got  %s\n want %s", got, v.Signature)
+			if Sign(v.Secret, []byte(v.Body), v.Timestamp) != v.Signature {
+				t.Fatal("Sign doesn't reproduce the server's signature")
 			}
 			ts := v.Timestamp
+			header := strconv.FormatInt(ts, 10)
+			if !VerifyHeaders(v.Secret, []byte(v.Body), v.Signature, header, &VerifyOptions{Now: ts}) {
+				t.Fatal("VerifyHeaders rejected a valid server signature")
+			}
 			if !Verify(v.Secret, []byte(v.Body), v.Signature, &VerifyOptions{Timestamp: &ts, Now: ts}) {
 				t.Fatal("Verify rejected a valid server signature")
 			}
-			// the bare hex (no sha256= prefix) must also verify
+			// a bare hex token (no sha256= prefix) is refused: webhookd always sends it (DEV-1334)
 			bare := strings.TrimPrefix(v.Signature, "sha256=")
-			if !Verify(v.Secret, []byte(v.Body), bare, &VerifyOptions{Timestamp: &ts, Now: ts}) {
-				t.Fatal("Verify rejected the bare-hex signature")
+			if VerifyHeaders(v.Secret, []byte(v.Body), bare, header, &VerifyOptions{Now: ts}) {
+				t.Fatal("VerifyHeaders accepted a bare-hex token")
+			}
+			if Verify(v.Secret, []byte(v.Body), bare, &VerifyOptions{Timestamp: &ts, Now: ts}) {
+				t.Fatal("Verify accepted a bare-hex token")
 			}
 			// a one-byte tamper must be rejected
 			if Verify(v.Secret, []byte(v.Body+" "), v.Signature, &VerifyOptions{Timestamp: &ts, Now: ts}) {
@@ -142,17 +149,31 @@ func TestVerifyMalformedTimestamp(t *testing.T) {
 	if Verify(testSecret, testBody, sig, &VerifyOptions{Timestamp: nil, Now: testTS}) {
 		t.Fatal("a signature signed with a timestamp must not verify body-only")
 	}
+	// VerifyHeaders takes the header itself, and refuses one that isn't 1-20 ASCII digits.
+	if VerifyHeaders(testSecret, testBody, sig, "not-a-number", &VerifyOptions{Now: testTS}) {
+		t.Fatal("VerifyHeaders accepted a non-integer timestamp header")
+	}
 }
 
-// TestVerifyNoTimestampSignsBodyOnly: when no timestamp is supplied, the signature is computed over
-// the body alone (no replay window).
-func TestVerifyNoTimestampSignsBodyOnly(t *testing.T) {
-	sig := signRaw(testSecret, testBody, nil)
-	if !Verify(testSecret, testBody, sig, &VerifyOptions{Timestamp: nil}) {
-		t.Fatal("expected a body-only signature to verify with no timestamp")
+// TestVerifyNoTimestampNeedsTheOptIn: with no timestamp, a request is refused (DEV-1337) unless the
+// caller opts in to checking the body alone, with no replay window.
+func TestVerifyNoTimestampNeedsTheOptIn(t *testing.T) {
+	sig := signRaw(testSecret, testBody, "")
+	if Verify(testSecret, testBody, sig, &VerifyOptions{Timestamp: nil}) {
+		t.Fatal("a body-only signature verified with no timestamp and no opt-in")
 	}
-	if !Verify(testSecret, testBody, sig, nil) {
-		t.Fatal("expected a body-only signature to verify with nil options")
+	if Verify(testSecret, testBody, sig, nil) {
+		t.Fatal("a body-only signature verified with nil options")
+	}
+	if VerifyHeaders(testSecret, testBody, sig, "", nil) {
+		t.Fatal("VerifyHeaders: a body-only signature verified with no timestamp and no opt-in")
+	}
+	optIn := &VerifyOptions{AllowBodyOnlyWithoutReplayProtection: true}
+	if !Verify(testSecret, testBody, sig, optIn) {
+		t.Fatal("a body-only signature didn't verify with the opt-in")
+	}
+	if !VerifyHeaders(testSecret, testBody, sig, "", optIn) {
+		t.Fatal("VerifyHeaders: a body-only signature didn't verify with the opt-in")
 	}
 }
 
